@@ -28,8 +28,10 @@ var BALL_R = 17;
 var START = { x: 195, y: 712 };
 var RIM_Y = 360, RIM_W = 38, RIM_S = RIM_W / 30;
 var RIM_END_R = 4.5;
+var NET_BOTTOM = RIM_Y + 50 * RIM_S;
 var G = 1700;
 var V_NEED = Math.sqrt(2 * G * (START.y - (RIM_Y - 25)));
+var AIM_NUDGE = 0.12;
 var START_TIME = (function () { var m = /[?&]t=(\d+)/.exec(location.search); return m ? clamp(+m[1], 5, 60) : 30; })();
 var TAU = Math.PI * 2;
 
@@ -384,8 +386,8 @@ function launch(f) {
   var vy = -V_NEED * fac;
   var tanA = clamp(ux / Math.max(0.3, uy), -0.8, 0.8);
   var vx = Math.abs(vy) * tanA * 0.4;
-  // aim assist (fades as the run goes on)
-  var A = clamp(0.7 - run.makes * 0.018, 0.32, 0.7);
+  // subtle launch-time aim nudge only (never pulls mid-flight)
+  var A = AIM_NUDGE;
   if (Math.abs(vy) < V_NEED) vy = -V_NEED;
   var disc = vy * vy - 2 * G * (START.y - RIM_Y);
   if (disc > 0) {
@@ -434,7 +436,7 @@ function onMake(b) {
     flash = 0.5; shake = 12; play('fire');
   }
   buzz(swish ? 18 : 10);
-  b.state = 'done'; b.fire = isFire() && !wasFire ? true : isFire();
+  b.state = 'done'; b.inside = true; b.fire = isFire() && !wasFire ? true : isFire();
   ghosts.push(b); ball = null; spawnTimer = 0.35;
   afterShot();
 }
@@ -443,7 +445,7 @@ function onMiss(b, why) {
   if (run.streak >= 3) addText('STREAK LOST', 195, clamp(b.y, 300, 600) - 40, 28, '#ff7a6a', { life: 1.0, vy: -25 });
   addText(why === 'air' ? 'AIRBALL' : 'MISS', clamp(b.x, 60, 330), clamp(b.y, 280, 640), 34, '#ff9d8a', { life: .9, rot: 0.08, vy: -35 });
   run.streak = 0; shake = Math.max(shake, 3);
-  play('miss'); b.state = 'done'; b.fire = false;
+  play('miss'); b.state = 'done'; b.inside = false; b.fire = false;
   ghosts.push(b); ball = null; spawnTimer = 0.35;
   afterShot();
 }
@@ -473,11 +475,6 @@ function updateBallPhysics(b, dt) {
           if (Math.hypot(b.vx, b.vy) < 60) b.vx += (nx >= 0 ? 1 : -1) * 70;
         }
       }
-    }
-    // backboard: soft bank assist, only for a falling ball
-    if (b.vy > 0 && !b.board && Math.abs(b.x - hoop.x) < 46 * RIM_S + 6 && b.y > RIM_Y - 68 * RIM_S && b.y < RIM_Y - 8 * RIM_S) {
-      b.board = true; b.vx *= 0.3; b.vx += (hoop.x - b.x) * 3.2; b.vy *= 0.82;
-      play('board'); shake = Math.max(shake, 2.5);
     }
     if (b.vy > 0 && py < RIM_Y && b.y >= RIM_Y && !b.crossDx) b.crossDx = b.x - hoop.x;
     // score
@@ -644,14 +641,19 @@ function drawPlay(g) {
       g.fillStyle = 'rgba(255,255,255,' + (0.16 * f) + ')'; g.beginPath(); g.arc(tp.x, tp.y, ballR(tp.y) * (0.4 + 0.5 * f), 0, TAU); g.fill();
     }
   }
-  for (i = 0; i < ghosts.length; i++) drawBall(g, ghosts[i], 1, ghosts[i].fire);
+  // balls that are inside the net (made shots dropping through) sit between back rim and front rim/net
+  for (i = 0; i < ghosts.length; i++) if (ghosts[i].inside && ghosts[i].y < NET_BOTTOM + BALL_R) drawBall(g, ghosts[i], 1, ghosts[i].fire);
   if (ball) {
     var b = ball, bob = b.state === 'ready' ? Math.sin(t * 3) * 3 : 0;
     var sc = b.state === 'ready' ? easeBack(b.age / 0.25) : 1;
     var bb = { x: b.x, y: b.y + bob, spin: b.spin };
-    drawBall(g, bb, clamp(b.age / 0.12, 0, 1), isFire(), ballR(b.y) * clamp(sc, 0.01, 1.2));
+    // the live ball is always in front: it is either rising, still above the rim, or falling beside/behind the rim
+    if (b.state !== 'flight') drawBall(g, bb, clamp(b.age / 0.12, 0, 1), isFire(), ballR(b.y) * clamp(sc, 0.01, 1.2));
   }
   hoopFront(g, hoop.x, RIM_Y, RIM_S, 1, hoop.netAmp, hoop.netT);
+  // everything else (rising balls, balls that missed beside/behind the rim, balls out the bottom of the net) is drawn IN FRONT
+  for (i = 0; i < ghosts.length; i++) if (!(ghosts[i].inside && ghosts[i].y < NET_BOTTOM + BALL_R)) drawBall(g, ghosts[i], 1, ghosts[i].fire);
+  if (ball && ball.state === 'flight') drawBall(g, ball, 1, isFire(), ballR(ball.y));
   // sparkles
   g.save(); g.globalCompositeOperation = 'lighter';
   for (i = 0; i < particles.length; i++) {
