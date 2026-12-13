@@ -17,6 +17,95 @@ canvas{display:block;position:fixed;left:0;top:0;touch-action:none;outline:none}
 <body>
 <canvas id="c"></canvas>
 <script>
+/* Swish Streak 3D physics. World units: ball radius = 1. x right, y up, z away from the shooter. */
+var Phys = (function () {
+  var C = {
+    g: 32, r: 1,
+    Ry: 15, Rz: 13, Rr: 2.1, tube: 0.22, ringPts: 32,
+    Zb: 16.4, bHalfW: 5.6, bBot: 13.4, bTop: 21.2,
+    eBoard: 0.8, muBoard: 0.08, eRim: 0.62, eFloor: 0.55,
+    netLen: 4.4, netRb: 1.45,
+    start: { x: 0, y: 5, z: 0 },
+    // ---- aim mapping (tuning knobs) ----
+    Lmin: 34, Lmax: 270,      // swipe length (design px) -> power 0..1
+    zNear: 4, zFar: 24,       // power 0..1 -> depth where the ball comes back down to rim height
+    vyLo: 28.5, vyHi: 28,     // power 0..1 -> launch up-speed (arc gets a little higher with power)
+    maxAng: 0.62,             // max swipe angle (rad) from straight up
+    lat: 18.4,                // tan(swipe angle) -> sideways landing offset (matches what you see on screen)
+    nudge: 0.12,              // fixed launch-time lateral nudge toward where the hoop will be (0 = none)
+    backspin: -15,            // rad/s about x (negative = backspin)
+    pMax: 1.3                 // over-long swipes keep adding power (so they can overshoot)
+  };
+  function landT(vy) { var d = vy * vy - 2 * C.g * (C.Ry - C.start.y); return d > 0 ? (vy + Math.sqrt(d)) / C.g : null; }
+  // swipe (design px, dy negative = up) -> launch. hoopAt(t) gives the hoop x at time t after launch (for the light nudge)
+  function aim(dx, dy, hoopAt) {
+    var L = Math.sqrt(dx * dx + dy * dy);
+    if (L < C.Lmin * 0.8 || dy > -12) return null;
+    var p = Math.max(0, Math.min(C.pMax, (L - C.Lmin) / (C.Lmax - C.Lmin)));
+    var a = Math.atan2(dx, -dy); a = Math.max(-C.maxAng, Math.min(C.maxAng, a));
+    var vy = C.vyLo + (C.vyHi - C.vyLo) * p, T = landT(vy);
+    var zl = C.zNear + (C.zFar - C.zNear) * p;
+    var xl = Math.tan(a) * C.lat;
+    var xRaw = xl;
+    if (hoopAt && C.nudge > 0) { var tR = T * Math.min(1, C.Rz / zl); xl = xl * (1 - C.nudge) + hoopAt(tR) * C.nudge; }
+    return { p: p, ang: a, L: L, vx: (xl - C.start.x) / T, vy: vy, vz: (zl - C.start.z) / T, T: T, xl: xl, zl: zl, xRaw: xRaw };
+  }
+  function mul(M, N) { var o = new Array(9); for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) o[i * 3 + j] = M[i * 3] * N[j] + M[i * 3 + 1] * N[3 + j] + M[i * 3 + 2] * N[6 + j]; return o; }
+  function rot(wx, wy, wz, dt) {
+    var l = Math.sqrt(wx * wx + wy * wy + wz * wz), a = l * dt; if (a < 1e-9) return null;
+    var x = wx / l, y = wy / l, z = wz / l, c = Math.cos(a), s = Math.sin(a), t = 1 - c;
+    return [t * x * x + c, t * x * y - s * z, t * x * z + s * y, t * x * y + s * z, t * y * y + c, t * y * z - s * x, t * x * z - s * y, t * y * z + s * x, t * z * z + c];
+  }
+  function renorm(M) { // Gram-Schmidt on columns to stop drift
+    var a = [M[0], M[3], M[6]], b = [M[1], M[4], M[7]];
+    var la = Math.hypot(a[0], a[1], a[2]); a = [a[0] / la, a[1] / la, a[2] / la];
+    var d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; b = [b[0] - d * a[0], b[1] - d * a[1], b[2] - d * a[2]];
+    var lb = Math.hypot(b[0], b[1], b[2]); b = [b[0] / lb, b[1] / lb, b[2] / lb];
+    var c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    return [a[0], b[0], c[0], a[1], b[1], c[1], a[2], b[2], c[2]];
+  }
+  function newBall() { return { x: C.start.x, y: C.start.y, z: C.start.z, vx: 0, vy: 0, vz: 0, wx: 0, wy: 0, wz: 0, M: [1, 0, 0, 0, 1, 0, 0, 0, 1], made: false, board: 0, rim: 0, floor: 0, t: 0, ev: [] }; }
+  function launchBall(b, L) { b.vx = L.vx; b.vy = L.vy; b.vz = L.vz; b.wx = C.backspin * (0.8 + 0.4 * L.p); b.wy = 0; b.wz = -L.vx * 0.5; b.t = 0; }
+  // one physics substep; hx = hoop (rim centre) x right now. Pushes events onto b.ev.
+  function step(b, h, hx, scoring) {
+    var r = C.r, py = b.y, pz = b.z;
+    b.vy -= C.g * h; b.x += b.vx * h; b.y += b.vy * h; b.z += b.vz * h; b.t += h;
+    var R = rot(b.wx, b.wy, b.wz, h); if (R) b.M = mul(R, b.M);
+    var hd = Math.hypot(b.x - hx, b.z - C.Rz);
+    // net: only damps a made ball dropping through (never steers it)
+    if (b.made && b.y < C.Ry + 0.3 && b.y > C.Ry - C.netLen - 0.5 && hd < C.Rr) { var k = Math.exp(-7 * h); b.vx *= k; b.vz *= k; b.vy *= Math.exp(-1.6 * h); }
+    // backboard face (plane z = Zb)
+    if (b.vz > 0 && b.z + r >= C.Zb && pz + r < C.Zb + 0.5 && Math.abs(b.x - hx) < C.bHalfW + 0.3 && b.y > C.bBot - 0.3 && b.y < C.bTop + 0.3) {
+      b.z = C.Zb - r; var vn = b.vz; b.vz = -vn * C.eBoard;
+      var jn = (1 + C.eBoard) * vn, vcx = b.vx + b.wy * r, vcy = b.vy - b.wx * r, vcl = Math.hypot(vcx, vcy);
+      if (vcl > 1e-6) { var j = Math.min(C.muBoard * jn, vcl / 3.5), jx = -vcx / vcl * j, jy = -vcy / vcl * j, I = 0.4 * r * r; b.vx += jx; b.vy += jy; b.wx += (-r * jy) / I; b.wy += (r * jx) / I; }
+      b.board++; b.ev.push({ type: 'board', x: b.x, y: b.y, rx: b.x - hx, speed: vn });
+    }
+    // rim: ring of spheres
+    var md = r + C.tube;
+    if (Math.abs(b.y - C.Ry) < md + 0.1 && Math.abs(hd - C.Rr) < md + 0.1) {
+      for (var q = 0; q < C.ringPts; q++) {
+        var an = q / C.ringPts * Math.PI * 2, rx = hx + Math.cos(an) * C.Rr, rz = C.Rz + Math.sin(an) * C.Rr;
+        var dx = b.x - rx, dy = b.y - C.Ry, dz = b.z - rz, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (d < md && d > 1e-6) {
+          var nx = dx / d, ny = dy / d, nz = dz / d; b.x = rx + nx * md; b.y = C.Ry + ny * md; b.z = rz + nz * md;
+          var v2 = b.vx * nx + b.vy * ny + b.vz * nz;
+          if (v2 < 0) { b.vx -= (1 + C.eRim) * v2 * nx; b.vy -= (1 + C.eRim) * v2 * ny; b.vz -= (1 + C.eRim) * v2 * nz; b.vx *= 0.98; b.vz *= 0.98; b.wx *= 0.7; b.rim++; b.ev.push({ type: 'rim', speed: -v2 }); }
+        }
+      }
+      hd = Math.hypot(b.x - hx, b.z - C.Rz);
+    }
+    // make: centre crosses the rim plane going down, inside the ring
+    if (scoring && !b.made && b.vy < 0 && py >= C.Ry && b.y < C.Ry && hd < C.Rr - 0.25) { b.made = true; b.ev.push({ type: 'make', hd: hd, swish: b.rim === 0, bank: b.board > 0 }); }
+    // floor
+    if (b.y - r < 0 && b.vy < 0) { b.y = r; b.vy = -b.vy * C.eFloor; b.vx *= 0.85; b.vz *= 0.85; b.floor++; b.ev.push({ type: 'floor', speed: -b.vy }); if (b.floor > 3) b.vy = 0; }
+  }
+  return { C: C, aim: aim, landT: landT, newBall: newBall, launchBall: launchBall, step: step, renorm: renorm };
+})();
+if (typeof module !== 'undefined') module.exports = Phys;
+
+</script>
+<script>
 (function () {
 'use strict';
 
@@ -24,16 +113,18 @@ canvas{display:block;position:fixed;left:0;top:0;touch-action:none;outline:none}
 var W = 390, H = 844;
 var FONT_T = "'Lilita One','Arial Rounded MT Bold','Trebuchet MS',system-ui,sans-serif";
 var FONT_L = "'Bungee','Arial Black',Impact,system-ui,sans-serif";
-var BALL_R = 17;
-var START = { x: 195, y: 712 };
-var RIM_Y = 360, RIM_W = 38, RIM_S = RIM_W / 30;
-var RIM_END_R = 4.5;
-var NET_BOTTOM = RIM_Y + 50 * RIM_S;
-var G = 1700;
-var V_NEED = Math.sqrt(2 * G * (START.y - (RIM_Y - 25)));
-var AIM_NUDGE = 0.12;
-var START_TIME = (function () { var m = /[?&]t=(\d+)/.exec(location.search); return m ? clamp(+m[1], 5, 60) : 30; })();
 var TAU = Math.PI * 2;
+var PC = Phys.C;
+var START_TIME = (function () { var m = /[?&]t=(\d+)/.exec(location.search); return m ? clamp(+m[1], 5, 60) : 30; })();
+// fixed camera behind + above the shooter
+var CAM = { y: 22, z: -15, p: 12 * Math.PI / 180, F: 520, cx: 195, cy: 317 };
+var CS = Math.cos(CAM.p), SN = Math.sin(CAM.p);
+var MIN_BALL_PX = 15;          // readability: the ball is never drawn smaller than this radius
+var HOOP_AMP_MAX = 5.2;        // world units the hoop can slide either side
+var BANK_BONUS = 5;            // flat bonus (x multiplier) for a bank make
+var PREVIEW_FRAC = 0.42;       // how much of the flight the dotted arc preview shows
+var RIM_W = 38, RIM_S = RIM_W / 30; // 2D hoop icon on the title / game-over screens
+function P(x, y, z) { var ry = y - CAM.y, rz = z - CAM.z; var zz = -ry * SN + rz * CS, yy = ry * CS + rz * SN; if (zz < 0.5) zz = 0.5; return { x: CAM.cx + CAM.F * x / zz, y: CAM.cy - CAM.F * yy / zz, d: zz, k: CAM.F / zz }; }
 
 var cv = document.getElementById('c');
 var ctx = cv.getContext('2d');
@@ -50,14 +141,15 @@ var LS = {
   set: function (k, v) { try { localStorage.setItem(k, String(v)); } catch (e) {} }
 };
 
+
 /* ---------- state ---------- */
 var best = parseInt(LS.get('swishstreak.best', '0'), 10) || 0;
 var sfxOn = LS.get('swishstreak.sfx', '1') !== '0';
 var screen = 'title';
 var clock = 0;
 var run = null;
-var ball = null, ghosts = [], particles = [], texts = [];
-var hoop = { x: W / 2, phase: 0, omega: 0, amp: 0, netAmp: 0, netT: 0 };
+var ball = null, ghosts = [], particles = [], texts = [], impacts = [];
+var hoop = { x: 0, phase: 0, omega: 0, amp: 0, netAmp: 0, netT: 0 };
 var shake = 0, flash = 0, fade = 0, hitStop = 0, spawnTimer = 0, overTimer = -1;
 var overT = 0, shownScore = 0, newBest = false, prevBest = 0;
 var pointer = null, pressed = null;
@@ -65,18 +157,15 @@ var statsLog = [];
 
 function newRun() {
   run = {
-    score: 0, streak: 0, bestStreak: 0, makes: 0, swishes: 0, shots: 0,
-    timeLeft: START_TIME, elapsed: 0, started: false, timeUp: false,
-    ticked: -1
+    score: 0, streak: 0, bestStreak: 0, makes: 0, swishes: 0, banks: 0, shots: 0,
+    timeLeft: START_TIME, elapsed: 0, started: false, timeUp: false, ticked: -1
   };
-  ball = null; ghosts = []; particles = []; texts = [];
-  hoop.x = W / 2; hoop.phase = 0; hoop.omega = 0; hoop.amp = 0; hoop.netAmp = 0;
+  ball = null; ghosts = []; particles = []; texts = []; impacts = [];
+  hoop.x = 0; hoop.phase = 0; hoop.omega = 0; hoop.amp = 0; hoop.netAmp = 0;
   spawnBall();
   spawnTimer = 0; overTimer = -1; shake = 0; hitStop = 0;
 }
-function spawnBall() {
-  ball = { x: START.x, y: START.y, vx: 0, vy: 0, spin: 0, state: 'ready', age: 0, rim: false, board: false, trail: [] };
-}
+function spawnBall() { ball = Phys.newBall(); ball.state = 'ready'; ball.age = 0; ball.trail = []; }
 function multFor(s) { return s >= 15 ? 5 : s >= 10 ? 4 : s >= 5 ? 3 : s >= 3 ? 2 : 1; }
 function isFire() { return !!run && run.streak >= 5; }
 
@@ -139,7 +228,6 @@ var sfx = {
 };
 function play(name, a) { statsLog.push(name); if (statsLog.length > 400) statsLog.shift(); try { sfx[name](a); } catch (e) {} }
 function buzz(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {} }
-
 /* ---------- layout ---------- */
 function resize() {
   dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -213,36 +301,47 @@ function flameIcon(g, x, y, s, t) {
   g.restore();
 }
 
-/* ---------- court background (cached) ---------- */
+/* ---------- court background (cached, 3D projected) ---------- */
+function rnd1(s) { var x = Math.sin(s * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+function poly(g, pts, fill, stroke, lw) { g.beginPath(); for (var i = 0; i < pts.length; i++) { var p = P(pts[i][0], pts[i][1], pts[i][2]); if (i) g.lineTo(p.x, p.y); else g.moveTo(p.x, p.y); } g.closePath(); if (fill) { g.fillStyle = fill; g.fill(); } if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw || 1; g.lineJoin = 'round'; g.stroke(); } }
+function seg3(g, a, b, w, col) { var dx = b[0] - a[0], dz = b[2] - a[2], l = Math.hypot(dx, dz) || 1, nx = -dz / l * w / 2, nz = dx / l * w / 2; poly(g, [[a[0] + nx, 0, a[2] + nz], [b[0] + nx, 0, b[2] + nz], [b[0] - nx, 0, b[2] - nz], [a[0] - nx, 0, a[2] - nz]], col); }
 function drawScene(g) {
-  var gr = g.createLinearGradient(0, 0, 0, H);
-  gr.addColorStop(0, '#1d1550'); gr.addColorStop(.35, '#4a2372'); gr.addColorStop(.62, '#b3446f'); gr.addColorStop(.78, '#f47b4e'); gr.addColorStop(.86, '#ffb45e'); gr.addColorStop(1, '#ffb45e');
-  g.fillStyle = gr; g.fillRect(0, 0, W, H);
-  var sx = 305, sg = g.createRadialGradient(sx, 560, 0, sx, 560, 120);
-  sg.addColorStop(0, '#fff3b0'); sg.addColorStop(.45, '#ffc35a'); sg.addColorStop(1, 'rgba(255,138,74,0)');
-  g.fillStyle = sg; g.beginPath(); g.arc(sx, 560, 120, 0, TAU); g.fill();
-  g.fillStyle = '#ffe7a0'; g.beginPath(); g.arc(sx, 560, 46, 0, TAU); g.fill();
-  g.fillStyle = 'rgba(255,255,255,.8)';
-  var stars = [[40,70,1.6],[120,40,1.2],[210,80,1.6],[340,50,1.4],[80,140,1.2],[300,120,1.3],[260,30,1.2],[20,200,1.1],[170,170,1],[360,210,1.1],[230,230,1]];
-  stars.forEach(function (s) { g.beginPath(); g.arc(s[0], s[1], s[2], 0, TAU); g.fill(); });
-  g.fillStyle = '#2a1a4a';
-  [[0,470,40,100],[44,440,30,130],[78,488,44,82],[126,455,26,115],[156,500,36,70],[196,470,28,100],[228,490,22,82],[330,460,26,110],[360,440,30,130],[52,424,4,18]].forEach(function (b) { g.fillRect(b[0], b[1], b[2], b[3]); });
-  g.fillStyle = 'rgba(255,217,138,.85)';
-  [[50,452],[60,466],[10,484],[22,500],[88,500],[104,512],[134,470],[368,455],[340,478],[140,490],[204,486],[372,490]].forEach(function (w) { g.fillRect(w[0], w[1], 4, 6); });
-  g.fillStyle = 'rgba(27,18,54,.55)'; g.fillRect(0, 520, W, 52);
-  g.strokeStyle = 'rgba(90,74,138,.7)'; g.lineWidth = 1; g.beginPath();
-  for (var i = 0; i < 40; i++) { g.moveTo(i * 10, 520); g.lineTo(i * 10 + 6, 572); g.moveTo(i * 10, 520); g.lineTo(i * 10 - 6, 572); }
-  g.stroke();
-  g.fillStyle = 'rgba(122,106,168,.8)'; g.fillRect(0, 520, W, 4);
-  var cg = g.createLinearGradient(0, 572, 0, H); cg.addColorStop(0, '#2f6f86'); cg.addColorStop(1, '#173c55');
-  g.fillStyle = cg; g.fillRect(0, 572, W, H - 572);
-  var fg = g.createLinearGradient(0, 572, 0, H); fg.addColorStop(0, '#c9663a'); fg.addColorStop(1, '#8e3f2a');
-  g.fillStyle = fg; g.beginPath(); g.moveTo(118, 572); g.lineTo(272, 572); g.lineTo(350, H); g.lineTo(40, H); g.closePath(); g.fill();
-  g.strokeStyle = 'rgba(255,233,200,.85)'; g.lineWidth = 3; g.lineJoin = 'round';
-  g.beginPath(); g.moveTo(118, 572); g.lineTo(272, 572); g.lineTo(350, H); g.lineTo(40, H); g.closePath(); g.stroke();
-  g.beginPath(); g.moveTo(166, 572); g.lineTo(224, 572); g.lineTo(246, 680); g.lineTo(144, 680); g.closePath(); g.stroke();
-  g.beginPath(); g.ellipse(195, 680, 52, 15, 0, 0, TAU); g.stroke();
-  g.fillStyle = '#0f2740'; g.fillRect(0, 571, W, 3);
+  var yb = P(0, 0, 80).y, HY = CAM.cy - CAM.F * Math.tan(CAM.p);
+  var sk = g.createLinearGradient(0, 0, 0, yb); sk.addColorStop(0, '#1a1248'); sk.addColorStop(.35, '#4b2478'); sk.addColorStop(.62, '#b3446f'); sk.addColorStop(.84, '#f47b4e'); sk.addColorStop(1, '#ffc069'); g.fillStyle = sk; g.fillRect(0, 0, W, yb + 1);
+  for (var i = 0; i < 46; i++) { g.fillStyle = 'rgba(255,255,255,' + (.2 + rnd1(i) * .5) + ')'; g.fillRect(rnd1(i + 9) * W, rnd1(i + 50) * HY * .8, 1.4, 1.4); }
+  var sg = g.createRadialGradient(300, yb - 16, 4, 300, yb - 16, 120); sg.addColorStop(0, 'rgba(255,240,190,.95)'); sg.addColorStop(.25, 'rgba(255,190,110,.55)'); sg.addColorStop(1, 'rgba(255,140,90,0)'); g.fillStyle = sg; g.fillRect(150, yb - 150, 240, 170);
+  g.fillStyle = '#ffe9a8'; g.beginPath(); g.arc(300, yb - 16, 26, 0, 7); g.fill();
+  [['#5a2a6e', 0], ['#2b1850', 1]].forEach(function (L) { var x = -10, s = L[1] * 77 + 3; while (x < W + 10) { var bw = 22 + rnd1(s++) * 34, bh = (L[1] ? 46 : 78) + rnd1(s++) * (L[1] ? 64 : 70); g.fillStyle = L[0]; g.fillRect(x, yb - bh, bw, bh + 2); if (L[1]) { for (var wy = yb - bh + 8; wy < yb - 6; wy += 9) for (var wx = x + 4; wx < x + bw - 5; wx += 8) { if (rnd1(wx * 3.1 + wy) > .66) { g.fillStyle = 'rgba(255,208,120,.8)'; g.fillRect(wx, wy, 3, 4); } } } x += bw + (L[1] ? 1 : 0) + rnd1(s++) * 6; } });
+  var gg = g.createLinearGradient(0, yb, 0, H); gg.addColorStop(0, '#3b2f63'); gg.addColorStop(.3, '#1f4f6a'); gg.addColorStop(1, '#10364d'); g.fillStyle = gg; g.fillRect(0, yb, W, H - yb);
+  var cz0 = -16, cz1 = 17.9, cw = 17, Rx = 0, Rz = PC.Rz;
+  var cg = g.createLinearGradient(0, P(0, 0, cz1).y, 0, H); cg.addColorStop(0, '#2f7c8f'); cg.addColorStop(1, '#256c80');
+  g.save(); g.beginPath(); [[Rx - cw, 0, cz0], [Rx + cw, 0, cz0], [Rx + cw, 0, cz1], [Rx - cw, 0, cz1]].forEach(function (a, i) { var p = P(a[0], a[1], a[2]); i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); }); g.closePath(); g.fillStyle = cg; g.fill(); g.clip();
+  for (var px = -cw; px <= cw; px += 2.4) { var a = P(Rx + px, 0, cz0), b = P(Rx + px, 0, cz1); g.strokeStyle = 'rgba(8,30,50,.16)'; g.lineWidth = 1; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke(); }
+  var lw = 6.6, lz = 3; poly(g, [[Rx - lw, 0, lz], [Rx + lw, 0, lz], [Rx + lw, 0, cz1], [Rx - lw, 0, cz1]], '#e0662f');
+  var pts = []; for (var an = 0; an <= Math.PI; an += Math.PI / 36) pts.push([Rx + Math.cos(an) * lw, 0, lz + Math.sin(an) * lw]); poly(g, pts, '#e0662f');
+  var c9 = P(Rx, 0, 9), lg = g.createRadialGradient(c9.x, c9.y, 10, c9.x, c9.y, 230); lg.addColorStop(0, 'rgba(255,200,120,.30)'); lg.addColorStop(1, 'rgba(255,200,120,0)'); g.fillStyle = lg; g.fillRect(0, 300, W, 544);
+  g.restore();
+  var LC = 'rgba(255,236,205,.92)', lt = .38;
+  function L(a, b, w) { seg3(g, a, b, w || lt, LC); }
+  L([Rx - cw, 0, cz1], [Rx + cw, 0, cz1], .5); L([Rx - cw, 0, cz0], [Rx - cw, 0, cz1]); L([Rx + cw, 0, cz0], [Rx + cw, 0, cz1]);
+  L([Rx - lw, 0, lz], [Rx + lw, 0, lz]); L([Rx - lw, 0, lz], [Rx - lw, 0, cz1]); L([Rx + lw, 0, lz], [Rx + lw, 0, cz1]);
+  var st = Math.PI / 36;
+  for (an = 0; an < Math.PI - 1e-6; an += st) L([Rx + Math.cos(an) * lw, 0, lz + Math.sin(an) * lw], [Rx + Math.cos(an + st) * lw, 0, lz + Math.sin(an + st) * lw]);
+  for (an = Math.PI, i = 0; an < TAU - 1e-6; an += st, i++) if (i % 2 === 0) L([Rx + Math.cos(an) * lw, 0, lz + Math.sin(an) * lw], [Rx + Math.cos(an + st) * lw, 0, lz + Math.sin(an + st) * lw]);
+  var tr = 14.5, s3 = Math.PI / 48; for (an = -Math.PI / 2; an < Math.PI / 2 - 1e-6; an += s3) L([Rx + Math.sin(an) * tr, 0, Rz - Math.cos(an) * tr], [Rx + Math.sin(an + s3) * tr, 0, Rz - Math.cos(an + s3) * tr]);
+  L([Rx - tr, 0, Rz], [Rx - tr, 0, cz1]); L([Rx + tr, 0, Rz], [Rx + tr, 0, cz1]);
+  [6.5, 9, 11.5, 14].forEach(function (z) { L([Rx - lw, 0, z], [Rx - lw - .9, 0, z], .3); L([Rx + lw, 0, z], [Rx + lw + .9, 0, z], .3); });
+  poly(g, [[Rx - cw - 60, 0, cz1], [Rx + cw + 60, 0, cz1], [Rx + cw + 60, 0, 27], [Rx - cw - 60, 0, 27]], 'rgba(10,20,50,.28)');
+  var y1 = P(0, 0, cz1).y + 20, hz = g.createLinearGradient(0, yb, 0, y1); hz.addColorStop(0, 'rgba(255,150,100,.34)'); hz.addColorStop(1, 'rgba(255,150,100,0)'); g.fillStyle = hz; g.fillRect(0, yb, W, y1 - yb);
+  var fz = 27, fh = 11;
+  poly(g, [[-90, 0, fz], [90, 0, fz], [90, fh, fz], [-90, fh, fz]], 'rgba(28,16,60,.5)');
+  g.save(); g.beginPath(); [[-90, 0, fz], [90, 0, fz], [90, fh, fz], [-90, fh, fz]].forEach(function (a, i) { var p = P(a[0], a[1], a[2]); i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); }); g.closePath(); g.clip();
+  g.strokeStyle = 'rgba(200,190,230,.34)'; g.lineWidth = .8;
+  for (var x = -90; x < 90; x += 2) { var a1 = P(x, 0, fz), b1 = P(x + fh, fh, fz); g.beginPath(); g.moveTo(a1.x, a1.y); g.lineTo(b1.x, b1.y); g.stroke(); var c1 = P(x + fh, 0, fz), d1 = P(x, fh, fz); g.beginPath(); g.moveTo(c1.x, c1.y); g.lineTo(d1.x, d1.y); g.stroke(); }
+  g.restore();
+  for (x = -90; x <= 90; x += 15) { var a2 = P(x, 0, fz), b2 = P(x, fh, fz); g.strokeStyle = '#3a2c66'; g.lineWidth = Math.max(1.5, a2.k * .5); g.beginPath(); g.moveTo(a2.x, a2.y); g.lineTo(b2.x, b2.y); g.stroke(); }
+  var ft = P(-90, fh, fz), fe = P(90, fh, fz); g.strokeStyle = '#6a5aa0'; g.lineWidth = 2.4; g.beginPath(); g.moveTo(ft.x, ft.y); g.lineTo(fe.x, fe.y); g.stroke();
+  var vg = g.createRadialGradient(195, 470, 200, 195, 470, 520); vg.addColorStop(0, 'rgba(10,5,30,0)'); vg.addColorStop(1, 'rgba(10,5,30,.45)'); g.fillStyle = vg; g.fillRect(0, 0, W, H);
 }
 function buildBg() {
   bgCache = document.createElement('canvas');
@@ -251,6 +350,116 @@ function buildBg() {
   var g = bgCache.getContext('2d'); g.scale(s, s); drawScene(g);
 }
 
+/* ---------- 3D hoop pieces (move with the hoop) ---------- */
+function drawPole(g, hx) {
+  var PZ = PC.Zb + 2.6, x0 = hx - 1.1, x1 = hx + 1.1, z0 = PZ - 1.1, z1 = PZ + 1.1, Ry = PC.Ry, Zb = PC.Zb;
+  var p1 = P(x0, 0, z0), p2 = P(x1, 0, z0);
+  var lf = g.createLinearGradient(p1.x, 0, p2.x, 0); lf.addColorStop(0, '#2b2150'); lf.addColorStop(1, '#4a3a86');
+  poly(g, [[x0, 0, z0], [x1, 0, z0], [x1, Ry + 2, z0], [x0, Ry + 2, z0]], lf);
+  if (hx > 0.3) poly(g, [[x0, 0, z0], [x0, 0, z1], [x0, Ry + 2, z1], [x0, Ry + 2, z0]], '#1d1640');
+  if (hx < -0.3) poly(g, [[x1, 0, z0], [x1, 0, z1], [x1, Ry + 2, z1], [x1, Ry + 2, z0]], '#1d1640');
+  poly(g, [[x0 - .4, 0, z0 - .4], [x1 + .4, 0, z0 - .4], [x1 + .4, 2.4, z0 - .4], [x0 - .4, 2.4, z0 - .4]], '#d1632c');
+  poly(g, [[x0 + .15, Ry + 2.1, Zb + .7], [x1 - .15, Ry + 2.1, Zb + .7], [x1 - .15, Ry + 2.1, z0], [x0 + .15, Ry + 2.1, z0]], '#5a4aa0');
+}
+function grad(g, y0, y1, c0, c1) { var gr = g.createLinearGradient(0, y0, 0, y1); gr.addColorStop(0, c0); gr.addColorStop(1, c1); return gr; }
+function drawBoard(g, hx) {
+  var x0 = hx - PC.bHalfW, x1 = hx + PC.bHalfW, y0 = PC.bBot, y1 = PC.bTop, zf = PC.Zb, zb = PC.Zb + .7, Ry = PC.Ry, Rz = PC.Rz, Rr = PC.Rr;
+  poly(g, [[x0, y1, zf], [x1, y1, zf], [x1, y1, zb], [x0, y1, zb]], '#cfc6ee');
+  poly(g, [[x0, y0, zf], [x1, y0, zf], [x1, y0, zb], [x0, y0, zb]], '#6c5fa8');
+  var a = P(0, y1, zf), b = P(0, y0, zf);
+  poly(g, [[x0, y0, zf], [x1, y0, zf], [x1, y1, zf], [x0, y1, zf]], grad(g, a.y, b.y, '#f6f2ff', '#cdc3f3'), '#ffffff', 1.4);
+  var m = .45;
+  poly(g, [[x0 + m, y0 + m, zf], [x1 - m, y0 + m, zf], [x1 - m, y1 - m, zf], [x0 + m, y1 - m, zf]], grad(g, a.y, b.y, 'rgba(150,190,235,.55)', 'rgba(120,150,225,.6)'));
+  poly(g, [[x0 + m, y1 - m, zf], [x0 + m + 3.2, y1 - m, zf], [x0 + m + .2, y0 + m + 3.2, zf], [x0 + m, y0 + m + 3.2, zf]], 'rgba(255,255,255,.16)');
+  poly(g, [[x0 + m + 4.4, y1 - m, zf], [x0 + m + 5.3, y1 - m, zf], [x0 + m + 2.3, y0 + m, zf], [x0 + m + 1.4, y0 + m, zf]], 'rgba(255,255,255,.10)');
+  var tx = 2.35, ty0 = Ry + .15, ty1 = Ry + 3.9;
+  poly(g, [[hx - tx, ty0, zf], [hx + tx, ty0, zf], [hx + tx, ty1, zf], [hx - tx, ty1, zf]], null, '#ff4f3d', Math.max(2, P(hx, ty0, zf).k * .22));
+  // impact rings on the glass
+  for (var i = 0; i < impacts.length; i++) {
+    var im = impacts[i], f = im.age / 0.5; if (f >= 1) continue;
+    var rad = .5 + f * 2.6, pts = [];
+    for (var k = 0; k < 24; k++) { var an = k / 24 * TAU; pts.push([hx + im.rx + Math.cos(an) * rad, im.y + Math.sin(an) * rad, zf - .01]); }
+    g.save(); g.globalCompositeOperation = 'lighter'; poly(g, pts, 'rgba(255,230,160,' + (.07 * (1 - f)) + ')', 'rgba(255,246,210,' + (.9 * (1 - f)) + ')', 2.6 * (1 - f) + .5); g.restore();
+  }
+  poly(g, [[hx - 1.1, Ry - .3, zf], [hx + 1.1, Ry - .3, zf], [hx + .35, Ry - .3, Rz + Rr], [hx - .35, Ry - .3, Rz + Rr]], '#ff8a4a');
+  poly(g, [[hx - 1.1, Ry - .3, zf], [hx + 1.1, Ry - .3, zf], [hx + 1.1, Ry - .7, zf], [hx - 1.1, Ry - .7, zf]], '#a9421b');
+}
+function drawRing(g, hx, half) {
+  var n = 28, a0 = half === 'back' ? 0 : Math.PI, segs = [];
+  for (var i = 0; i < n; i++) { var A = a0 + i / n * Math.PI, B = a0 + (i + 1) / n * Math.PI; var p = P(hx + Math.cos(A) * PC.Rr, PC.Ry, PC.Rz + Math.sin(A) * PC.Rr), q = P(hx + Math.cos(B) * PC.Rr, PC.Ry, PC.Rz + Math.sin(B) * PC.Rr); segs.push([p, q, (p.k + q.k) / 2 * PC.tube * 2 * 1.05]); }
+  g.save(); g.lineCap = 'round';
+  [['#9c3512', 1.6, 0], ['#ff6a28', 0, 0], ['rgba(255,200,140,.9)', 0, -.2]].forEach(function (pass, pi) { segs.forEach(function (sg) { g.strokeStyle = pass[0]; g.lineWidth = pi === 0 ? sg[2] + pass[1] : (pi === 1 ? sg[2] : sg[2] * .36); var dy = pass[2] * sg[2]; g.beginPath(); g.moveTo(sg[0].x, sg[0].y + dy); g.lineTo(sg[1].x, sg[1].y + dy); g.stroke(); }); });
+  g.restore();
+}
+function netPoint(hx, th, s, N) {
+  var tw = th, rr0 = PC.Rr * (1 - s * .45);
+  var x = hx + Math.cos(tw) * rr0, z = PC.Rz + Math.sin(tw) * rr0, y = PC.Ry - s * PC.netLen;
+  if (N.sway) { x += N.sway.ax * s * s; z += N.sway.az * s * s; }
+  for (var i = 0; i < N.balls.length; i++) {
+    var b = N.balls[i], dy = (y - b.y) / 2.1, inf = Math.exp(-dy * dy), dx = x - b.x, dz = z - b.z, d = Math.hypot(dx, dz) || 1e-3, need = 1.25;
+    if (d < need) { x += (dx / d * need - dx) * inf; z += (dz / d * need - dz) * inf; }
+  }
+  return [x, y, z];
+}
+function drawNet(g, hx, half, N) {
+  var NS = 16, M = 6;
+  function line(pts, al) { g.beginPath(); for (var k = 0; k < pts.length; k++) { var p = P(pts[k][0], pts[k][1], pts[k][2]); k ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); } g.strokeStyle = 'rgba(255,255,255,' + al + ')'; g.lineWidth = 1.5; g.stroke(); }
+  g.save(); g.lineCap = 'round'; g.lineJoin = 'round';
+  for (var i = 0; i < NS; i++) {
+    var s1 = [], s2 = [];
+    for (var j = 0; j <= M; j++) { s1.push(netPoint(hx, i / NS * TAU + (j / M) * 0.55, j / M, N)); s2.push(netPoint(hx, i / NS * TAU - (j / M) * 0.55, j / M, N)); }
+    [s1, s2].forEach(function (s) { var mid = s[s.length >> 1], front = mid[2] < PC.Rz; if ((half === 'front') === front) line(s, front ? .88 : .55); });
+  }
+  for (j = 2; j <= M; j += 2) {
+    var cur = [];
+    for (i = 0; i <= NS; i++) { var pt = netPoint(hx, i / NS * TAU, j / M, N), fr = pt[2] < PC.Rz; if ((half === 'front') === fr) cur.push(pt); else { if (cur.length > 1) line(cur, fr ? .35 : .5); cur = []; } }
+    if (cur.length > 1) line(cur, half === 'front' ? .5 : .35);
+  }
+  g.restore();
+}
+/* ---------- 3D ball ---------- */
+var SEAMS = (function () {
+  var out = [];
+  function circ(nx, ny, nz, off, r) { var ax = Math.abs(nx) < .9 ? [1, 0, 0] : [0, 1, 0]; var ux = ny * ax[2] - nz * ax[1], uy = nz * ax[0] - nx * ax[2], uz = nx * ax[1] - ny * ax[0], ul = Math.hypot(ux, uy, uz); ux /= ul; uy /= ul; uz /= ul; var vx = ny * uz - nz * uy, vy = nz * ux - nx * uz, vz = nx * uy - ny * ux, pts = []; for (var i = 0; i <= 40; i++) { var a = i / 40 * TAU, c = Math.cos(a) * r, s = Math.sin(a) * r; pts.push([nx * off + ux * c + vx * s, ny * off + uy * c + vy * s, nz * off + uz * c + vz * s]); } return pts; }
+  out.push(circ(1, 0, 0, 0, 1)); out.push(circ(0, 1, 0, 0, 1)); var o = .62, r = Math.sqrt(1 - o * o); out.push(circ(0, 0, 1, o, r)); out.push(circ(0, 0, 1, -o, r)); return out;
+})();
+function ballScreen(b) { var p = P(b.x, b.y, b.z); p.r = Math.max(MIN_BALL_PX, p.k * PC.r); return p; }
+function drawBall3(g, b, fire, alpha, sc) {
+  var p = ballScreen(b), R = p.r * (sc || 1), M = b.M;
+  if (R < 0.5) return;
+  g.save(); if (alpha !== undefined) g.globalAlpha *= alpha;
+  if (fire) { g.save(); g.globalCompositeOperation = 'lighter'; var gr2 = g.createRadialGradient(p.x, p.y, R * .6, p.x, p.y, R * 2.4); gr2.addColorStop(0, 'rgba(255,140,40,.65)'); gr2.addColorStop(1, 'rgba(255,60,10,0)'); g.fillStyle = gr2; g.beginPath(); g.arc(p.x, p.y, R * 2.4, 0, TAU); g.fill(); g.restore(); }
+  var vx = -b.x, vy = CAM.y - b.y, vz = CAM.z - b.z, vl = Math.hypot(vx, vy, vz); vx /= vl; vy /= vl; vz /= vl;
+  var bg = g.createRadialGradient(p.x - R * .38, p.y - R * .42, R * .1, p.x, p.y, R * 1.05);
+  if (fire) { bg.addColorStop(0, '#fff2a0'); bg.addColorStop(.45, '#ff9a2a'); bg.addColorStop(1, '#b8360c'); } else { bg.addColorStop(0, '#ffa860'); bg.addColorStop(.45, '#ec6a1c'); bg.addColorStop(1, '#8f330a'); }
+  g.fillStyle = bg; g.beginPath(); g.arc(p.x, p.y, R, 0, TAU); g.fill();
+  g.save(); g.beginPath(); g.arc(p.x, p.y, R, 0, TAU); g.clip(); g.lineCap = 'round'; g.lineJoin = 'round';
+  var lw = Math.max(1.2, R * .085);
+  for (var si = 0; si < SEAMS.length; si++) {
+    var sm = SEAMS[si], run0 = [];
+    var flush = function () { if (run0.length > 1) { g.beginPath(); for (var k = 0; k < run0.length; k++) k ? g.lineTo(run0[k][0], run0[k][1]) : g.moveTo(run0[k][0], run0[k][1]); g.strokeStyle = '#2a0f05'; g.lineWidth = lw; g.stroke(); } run0 = []; };
+    for (var k = 0; k < sm.length; k++) {
+      var u = sm[k], wx = M[0] * u[0] + M[1] * u[1] + M[2] * u[2], wy = M[3] * u[0] + M[4] * u[1] + M[5] * u[2], wz = M[6] * u[0] + M[7] * u[1] + M[8] * u[2];
+      if ((wx * vx + wy * vy + wz * vz) <= 0.02) { flush(); continue; }
+      run0.push([p.x + R * wx, p.y - R * (wy * CS + wz * SN)]);
+    }
+    flush();
+  }
+  var sh = g.createRadialGradient(p.x - R * .35, p.y - R * .4, R * .2, p.x, p.y, R * 1.05); sh.addColorStop(0, 'rgba(255,255,255,0)'); sh.addColorStop(.6, 'rgba(60,10,0,.05)'); sh.addColorStop(1, 'rgba(40,5,0,.5)'); g.fillStyle = sh; g.fillRect(p.x - R, p.y - R, R * 2, R * 2);
+  g.restore();
+  var hg = g.createRadialGradient(p.x - R * .4, p.y - R * .45, 0, p.x - R * .4, p.y - R * .45, R * .5); hg.addColorStop(0, 'rgba(255,255,255,.8)'); hg.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = hg; g.beginPath(); g.arc(p.x - R * .4, p.y - R * .45, R * .5, 0, TAU); g.fill();
+  g.strokeStyle = fire ? 'rgba(255,220,120,.85)' : 'rgba(60,15,0,.7)'; g.lineWidth = 1.2; g.beginPath(); g.arc(p.x, p.y, R, 0, TAU); g.stroke();
+  g.restore();
+}
+function drawShadow(g, b, alpha) {
+  var h = Math.max(0, b.y - PC.r), sc = 1 / (1 + h * .09), al = Math.max(0, .62 * Math.pow(sc, 1.4)) * (alpha === undefined ? 1 : alpha);
+  var rad = (PC.r * 1.15 * sc + .12) * 1.25, c = P(b.x, 0, b.z), pts = [];
+  for (var i = 0; i < 20; i++) { var a = i / 20 * TAU; pts.push([b.x + Math.cos(a) * rad, .02, b.z + Math.sin(a) * rad]); }
+  var gr = g.createRadialGradient(c.x, c.y, 0, c.x, c.y, Math.max(2, rad * c.k * .9)); gr.addColorStop(0, 'rgba(8,4,28,' + al + ')'); gr.addColorStop(.7, 'rgba(8,4,28,' + al * .8 + ')'); gr.addColorStop(1, 'rgba(8,4,28,0)');
+  poly(g, pts, gr);
+}
+
+/* ---------- 2D hoop + ball (title / game-over art) ---------- */
 /* ---------- hoop / ball drawing ---------- */
 function hoopBack(g, x, y, s, alpha) {
   g.save(); g.translate(x, y); g.globalAlpha *= (alpha === undefined ? 1 : alpha);
@@ -289,8 +498,8 @@ function hoopFront(g, x, y, s, alpha, netAmp, netT) {
   g.strokeStyle = '#ff8a3d'; g.lineWidth = 2 * s; g.beginPath(); g.ellipse(0, -1.5, rw, 7 * s, 0, 0.1, Math.PI - 0.1); g.stroke();
   g.restore();
 }
-function ballR(y) { var k = clamp((y - RIM_Y) / (START.y - RIM_Y), 0, 1); return BALL_R + 11 * k * k * (3 - 2 * k); }
-function drawBall(g, b, alpha, fire, rOverride) {
+function ballR() { return 17; }
+function drawBall2D(g, b, alpha, fire, rOverride) {
   var r = rOverride || ballR(b.y);
   g.save(); g.translate(b.x, b.y); g.globalAlpha *= (alpha === undefined ? 1 : alpha);
   if (fire) {
@@ -315,7 +524,6 @@ function drawBall(g, b, alpha, fire, rOverride) {
   g.fillStyle = 'rgba(255,255,255,.45)'; g.beginPath(); g.ellipse(-r * .35, -r * .4, r * .22, r * .13, -0.6, 0, TAU); g.fill();
   g.restore();
 }
-
 /* ---------- ui helpers ---------- */
 var BTN = {
   play:   { x: 70,  y: 672, w: 250, h: 78 },
@@ -353,146 +561,101 @@ function sparkBurst(x, y, n, colors, spd) {
     particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60, life: rnd(.35, .75), max: .75, size: rnd(2, 4.5), color: colors[(Math.random() * colors.length) | 0], g: 500, add: true });
   }
 }
-function emitFire(b, n) {
-  var r = ballR(b.y);
-  for (var i = 0; i < n; i++) {
-    particles.push({ x: b.x + rnd(-r * .5, r * .5), y: b.y + rnd(-r * .2, r * .6), vx: rnd(-25, 25) - b.vx * .08, vy: rnd(10, 70) - b.vy * .12, life: rnd(.3, .6), max: .6, size: rnd(r * .45, r * .95), color: 'fire', g: -140, add: true });
-  }
+
+function emitFire3(b, n) {
+  var p = ballScreen(b), r = p.r;
+  for (var i = 0; i < n; i++) particles.push({ x: p.x + rnd(-r * .5, r * .5), y: p.y + rnd(-r * .2, r * .6), vx: rnd(-25, 25), vy: rnd(10, 60), life: rnd(.3, .6), max: .6, size: rnd(r * .45, r * .95), color: 'fire', g: -140, add: true });
 }
+function rimScreen() { return P(hoop.x, PC.Ry, PC.Rz); }
 
 /* ---------- game logic ---------- */
-function computeFlick(pts) {
-  var last = pts[pts.length - 1], i0 = pts.length - 1;
-  while (i0 > 0 && last.t - pts[i0 - 1].t <= 110) i0--;
-  if (i0 === pts.length - 1 && pts.length > 1) i0 = pts.length - 2;
-  var first = pts[i0], dt = Math.max(0.016, (last.t - first.t) / 1000);
-  var dx = last.x - first.x, dy = last.y - first.y, dist = Math.sqrt(dx * dx + dy * dy);
-  return { dx: dx, dy: dy, dist: dist, speed: dist / dt };
-}
+function hoopAt(t) { return hoop.amp * Math.sin(hoop.phase + hoop.omega * t); }
+function swipeVec(pts) { var a = pts[0], b = pts[pts.length - 1]; return { dx: b.x - a.x, dy: b.y - a.y }; }
 function tryFlick(pts) {
   if (!run || !ball || ball.state !== 'ready' || ball.age < 0.12 || overTimer >= 0) return;
   if (pts.length < 2) return;
-  var f = computeFlick(pts);
-  if (f.dist < 22 || f.speed < 520 || f.dy / f.dist > -0.35) {
-    if (f.dist > 15) addText('FLICK UP!', START.x, START.y - 80, 26, '#fff', { life: .7, vy: -30 });
-    return;
-  }
-  launch(f);
+  var v = swipeVec(pts), L = Phys.aim(v.dx, v.dy, hoopAt);
+  if (!L) { if (Math.hypot(v.dx, v.dy) > 15) addText('FLICK UP!', 195, 600, 26, '#fff', { life: .7, vy: -30 }); return; }
+  launch(L);
 }
-function launch(f) {
-  var uy = Math.abs(f.dy / f.dist), ux = f.dx / f.dist;
-  var power = clamp((f.speed - 700) / 2100, 0, 1);
-  var fac = 1 + 0.15 * clamp((f.speed - 1200) / 2300, 0, 1);
-  var vy = -V_NEED * fac;
-  var tanA = clamp(ux / Math.max(0.3, uy), -0.8, 0.8);
-  var vx = Math.abs(vy) * tanA * 0.4;
-  // subtle launch-time aim nudge only (never pulls mid-flight)
-  var A = AIM_NUDGE;
-  if (Math.abs(vy) < V_NEED) vy = -V_NEED;
-  var disc = vy * vy - 2 * G * (START.y - RIM_Y);
-  if (disc > 0) {
-    var t = (-vy + Math.sqrt(disc)) / G;
-    var hx = hoop.x + hoop.amp * (Math.sin(hoop.phase + hoop.omega * t) - Math.sin(hoop.phase));
-    var ideal = (hx - START.x) / t;
-    run.dbg = { t: t, hx: hx, ideal: ideal, vxUser: vx, A: A, hoopNow: hoop.x };
-    vx = vx * (1 - A) + ideal * A;
-  }
-  ball.vx = vx; ball.vy = vy; ball.state = 'flight'; ball.age = 0;
-  ball.spin = 0; ball.spinV = clamp(vx / 60, -6, 6) + (vx >= 0 ? 2 : -2);
+function launch(L) {
+  Phys.launchBall(ball, L);
+  ball.state = 'flight'; ball.age = 0; ball.trail = [];
+  run.dbg = { p: L.p, xl: L.xl, xRaw: L.xRaw, zl: L.zl, vx: L.vx, vy: L.vy, vz: L.vz, T: L.T, hoopNow: hoop.x };
   run.shots++;
   if (!run.started) { run.started = true; play('start'); }
   play('shoot');
 }
-function addTime(sec) {
-  run.timeLeft = Math.min(45, run.timeLeft + sec);
-}
-function onMake(b) {
-  run.lastRes = { res: 'make', crossDx: b.x - hoop.x, rim: b.rim };
-  var swish = !b.rim;
-  run.streak++; run.makes++; if (swish) run.swishes++;
+function addTime(sec) { run.timeLeft = Math.min(45, run.timeLeft + sec); }
+function onMake(b, e) {
+  var swish = e.swish, bank = e.bank;
+  run.lastRes = { res: 'make', swish: swish, bank: bank, rim: b.rim > 0, board: b.board > 0, hd: e.hd };
+  run.streak++; run.makes++; if (swish) run.swishes++; if (bank) run.banks++;
   if (run.streak > run.bestStreak) run.bestStreak = run.streak;
-  var mult = multFor(run.streak), pts = (swish ? 10 : 5) * mult;
+  var mult = multFor(run.streak), pts = ((swish ? 10 : 5) + (bank ? BANK_BONUS : 0)) * mult;
   run.score += pts;
   var add = 0;
   if (!run.timeUp) { add = Math.max(0.4, 1.2 - 0.06 * run.makes); addTime(add); }
   hoop.netAmp = 1; hoop.netT = 0;
   var wasFire = run.streak === 5;
   shake = Math.max(shake, swish ? 7 : 4); hitStop = 0.045;
-  var hy = RIM_Y;
-  if (swish) {
-    addText('SWISH!', clamp(hoop.x + 14, 80, 320), hy - 4, 36, '#ffe45c', { rot: -0.14, life: 0.95, sw: 6 });
-    addText('+' + pts, clamp(hoop.x + 40, 90, 340), hy + 36, 26, '#fff', { rot: -0.07, life: 0.95 });
-    sparkBurst(hoop.x, hy + 10, 16, ['#ffe45c', '#fff7cf', '#ffb02e'], 280);
-    play('swish', run.streak);
+  var rs = rimScreen(), tx = clamp(rs.x + 10, 90, 300), ty = rs.y - 70;
+  if (bank) {
+    addText('BANK SHOT!', tx, ty, 38, '#7fe8ff', { rot: -0.1, life: 1.1, sw: 6 });
+    addText('+' + pts, clamp(rs.x + 40, 90, 340), ty + 40, 26, '#fff', { rot: -0.06, life: 1.0 });
+    sparkBurst(rs.x, rs.y + 6, 18, ['#7fe8ff', '#ffffff', '#ffe45c'], 280); play('board'); play('swish', run.streak);
+  } else if (swish) {
+    addText('SWISH!', tx, ty, 36, '#ffe45c', { rot: -0.14, life: 0.95, sw: 6 });
+    addText('+' + pts, clamp(rs.x + 40, 90, 340), ty + 40, 26, '#fff', { rot: -0.07, life: 0.95 });
+    sparkBurst(rs.x, rs.y + 6, 16, ['#ffe45c', '#fff7cf', '#ffb02e'], 280); play('swish', run.streak);
   } else {
-    addText('BUCKET!', clamp(hoop.x + 14, 80, 320), hy - 4, 30, '#ffd0a0', { rot: -0.1, life: 0.9 });
-    addText('+' + pts, clamp(hoop.x + 40, 90, 340), hy + 34, 24, '#fff', { rot: -0.06, life: 0.9 });
-    sparkBurst(hoop.x, hy + 10, 8, ['#ffd0a0', '#fff'], 200);
-    play('basket', run.streak);
+    addText('BUCKET!', tx, ty, 30, '#ffd0a0', { rot: -0.1, life: 0.9 });
+    addText('+' + pts, clamp(rs.x + 40, 90, 340), ty + 38, 24, '#fff', { rot: -0.06, life: 0.9 });
+    sparkBurst(rs.x, rs.y + 6, 8, ['#ffd0a0', '#fff'], 200); play('basket', run.streak);
   }
   if (add > 0) addText('+' + add.toFixed(1) + 's', 195, 226, 22, '#5fe08a', { life: .9, vy: -18, sw: 4 });
-  if (wasFire) {
-    addText('ON FIRE!', 195, 300, 60, '#ffb02e', { life: 1.5, vy: -18, sw: 8, rot: -0.05 });
-    flash = 0.5; shake = 12; play('fire');
-  }
+  if (wasFire) { addText('ON FIRE!', 195, 300, 60, '#ffb02e', { life: 1.5, vy: -18, sw: 8, rot: -0.05 }); flash = 0.5; shake = 12; play('fire'); }
   buzz(swish ? 18 : 10);
-  b.state = 'done'; b.inside = true; b.fire = isFire() && !wasFire ? true : isFire();
-  ghosts.push(b); ball = null; spawnTimer = 0.35;
-  afterShot();
+  b.fire = isFire(); toGhost(b);
 }
 function onMiss(b, why) {
-  if (run) run.lastRes = { res: 'miss', why: why, crossDx: b.crossDx, rim: b.rim, x: b.x, y: b.y };
-  if (run.streak >= 3) addText('STREAK LOST', 195, clamp(b.y, 300, 600) - 40, 28, '#ff7a6a', { life: 1.0, vy: -25 });
-  addText(why === 'air' ? 'AIRBALL' : 'MISS', clamp(b.x, 60, 330), clamp(b.y, 280, 640), 34, '#ff9d8a', { life: .9, rot: 0.08, vy: -35 });
+  run.lastRes = { res: 'miss', why: why, rim: b.rim > 0, board: b.board > 0, x: b.x, y: b.y, z: b.z };
+  var sp = ballScreen(b);
+  if (run.streak >= 3) addText('STREAK LOST', 195, clamp(sp.y, 300, 600) - 40, 28, '#ff7a6a', { life: 1.0, vy: -25 });
+  addText(why === 'air' ? 'AIRBALL' : 'MISS', clamp(sp.x, 60, 330), clamp(sp.y, 300, 640), 34, '#ff9d8a', { life: .9, rot: 0.08, vy: -35 });
   run.streak = 0; shake = Math.max(shake, 3);
-  play('miss'); b.state = 'done'; b.inside = false; b.fire = false;
-  ghosts.push(b); ball = null; spawnTimer = 0.35;
-  afterShot();
+  play('miss'); b.fire = false; toGhost(b);
 }
-function afterShot() {
-  if (run.timeUp) overTimer = 1.0;
-}
-function updateBallPhysics(b, dt) {
-  var N = 5, h = dt / N;
+function toGhost(b) { b.state = 'done'; b.gAge = 0; ghosts.push(b); ball = null; spawnTimer = 0.35; if (run.timeUp) overTimer = 1.0; }
+function stepBall(b, dt, live) {
+  var N = Math.max(1, Math.ceil(dt * 240)), h = dt / N;
   for (var i = 0; i < N; i++) {
-    b.vy += G * h;
-    var py = b.y;
-    b.x += b.vx * h; b.y += b.vy * h;
-    b.spin += b.spinV * h;
-    // rim ends
-    var ends = [hoop.x - RIM_W, hoop.x + RIM_W];
-    for (var k = 0; k < 2; k++) {
-      var dx = b.x - ends[k], dy = b.y - RIM_Y, dd = Math.sqrt(dx * dx + dy * dy), minD = BALL_R + RIM_END_R;
-      if (b.vy > -120 && dd < minD && dd > 0.001) {
-        var nx = dx / dd, ny = dy / dd;
-        b.x = ends[k] + nx * minD; b.y = RIM_Y + ny * minD;
-        var vn = b.vx * nx + b.vy * ny;
-        if (vn < 0) {
-          b.vx -= 1.6 * vn * nx; b.vy -= 1.6 * vn * ny;
-          b.vx *= 0.97;
-          if (Math.abs(vn) > 90) { play('rim'); shake = Math.max(shake, 2.5); sparkBurst(ends[k], RIM_Y, 4, ['#fff', '#ffd0a0'], 140); }
-          b.rim = true; b.spinV = -b.spinV * 0.6 + nx * 3;
-          if (Math.hypot(b.vx, b.vy) < 60) b.vx += (nx >= 0 ? 1 : -1) * 70;
-        }
-      }
+    Phys.step(b, h, hoop.x, live);
+    while (b.ev.length) {
+      var e = b.ev.shift();
+      if (e.type === 'board') { impacts.push({ rx: e.rx, y: e.y, age: 0 }); if (e.speed > 3) { play('board'); shake = Math.max(shake, 2.5); } }
+      else if (e.type === 'rim') { if (e.speed > 4) { play('rim'); shake = Math.max(shake, 2); var rs = rimScreen(); sparkBurst(ballScreen(b).x, rs.y, 4, ['#fff', '#ffd0a0'], 140); } }
+      else if (e.type === 'make' && live) { onMake(b, e); }
     }
-    if (b.vy > 0 && py < RIM_Y && b.y >= RIM_Y && !b.crossDx) b.crossDx = b.x - hoop.x;
-    // score
-    if (b.vy > 0 && py < RIM_Y && b.y >= RIM_Y && Math.abs(b.x - hoop.x) < RIM_W - 6) { onMake(b); return; }
-    // miss conditions
-    if (b.vy > 0 && b.y > RIM_Y + 70) { onMiss(b, b.maxUp && b.maxUp > RIM_Y - 10 ? 'air' : 'miss'); return; }
-    if (b.x < -40 || b.x > W + 40 || b.age > 6) { onMiss(b, 'miss'); return; }
-    if (!b.maxUp || b.y < b.maxUp) b.maxUp = b.y;
+    if (live && b.state === 'flight') {
+      if (!b.maxY || b.y > b.maxY) b.maxY = b.y;
+      var why = null;
+      if (b.vy < 0 && b.y < PC.Ry - 2.6) why = (b.rim || b.board) ? 'miss' : 'air';
+      else if (b.z > PC.Zb + 8 || b.z < -6 || Math.abs(b.x) > 40 || b.t > 4.5) why = (b.rim || b.board) ? 'miss' : 'air';
+      if (why) { onMiss(b, why); }
+    }
+    if (b.state !== 'flight' && live) live = false;
   }
+  b.M = Phys.renorm(b.M);
 }
 function updateHoop(dt) {
   var makes = run ? run.makes : 0, el = run ? run.elapsed : 0;
-  var tAmp = makes === 0 ? 0 : Math.min(108, 24 + makes * 7);
-  var tOm = makes === 0 ? 0 : Math.min(3.0, 1.0 + 0.04 * el + 0.05 * makes);
+  var tAmp = makes === 0 ? 0 : Math.min(HOOP_AMP_MAX, 1.1 + makes * 0.36);
+  var tOm = makes === 0 ? 0 : Math.min(2.6, 0.9 + 0.035 * el + 0.045 * makes);
   hoop.amp += (tAmp - hoop.amp) * Math.min(1, dt * 2.2);
   hoop.omega += (tOm - hoop.omega) * Math.min(1, dt * 2.2);
   hoop.phase += hoop.omega * dt;
-  hoop.x = W / 2 + hoop.amp * Math.sin(hoop.phase);
+  hoop.x = hoop.amp * Math.sin(hoop.phase);
   if (hoop.netAmp > 0) { hoop.netT += dt; hoop.netAmp = Math.max(0, hoop.netAmp - dt * 1.6); }
 }
 function update(dt) {
@@ -500,54 +663,37 @@ function update(dt) {
   if (fade > 0) fade = Math.max(0, fade - dt * 3);
   if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
   shake = Math.max(0, shake - dt * 28);
-  // particles + texts
-  for (var i = particles.length - 1; i >= 0; i--) {
-    var p = particles[i]; p.life -= dt;
-    if (p.life <= 0) { particles.splice(i, 1); continue; }
-    p.vy += (p.g || 0) * dt; p.x += p.vx * dt; p.y += p.vy * dt;
-  }
+  for (var i = particles.length - 1; i >= 0; i--) { var p = particles[i]; p.life -= dt; if (p.life <= 0) { particles.splice(i, 1); continue; } p.vy += (p.g || 0) * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
   for (i = texts.length - 1; i >= 0; i--) { var tx = texts[i]; tx.life -= dt; tx.y += tx.vy * dt; if (tx.life <= 0) texts.splice(i, 1); }
+  for (i = impacts.length - 1; i >= 0; i--) { impacts[i].age += dt; if (impacts[i].age > 0.5) impacts.splice(i, 1); }
   for (i = ghosts.length - 1; i >= 0; i--) {
-    var gb = ghosts[i]; gb.vy += G * dt; gb.x += gb.vx * dt; gb.y += gb.vy * dt; gb.spin += (gb.spinV || 0) * dt;
-    if (Math.abs(gb.x - hoop.x) < RIM_W - 4 && gb.y > RIM_Y && gb.y < RIM_Y + 60) { gb.vx *= (1 - 5 * dt); gb.vy *= (1 - 2.2 * dt); }
-    if (gb.fire) emitFire(gb, 1);
-    if (gb.y > 960) ghosts.splice(i, 1);
+    var gb = ghosts[i]; gb.gAge += dt; stepBall(gb, dt, false);
+    if (gb.fire && gb.gAge < 0.8) emitFire3(gb, 1);
+    if (gb.gAge > 2.2 || gb.z < -14) ghosts.splice(i, 1);
   }
-  if (screen === 'title') {
-    hoop.phase += dt * 0.0; hoop.netAmp = 0;
-    return;
-  }
+  if (screen === 'title') { hoop.netAmp = 0; return; }
   if (screen !== 'play' || !run) { if (screen === 'over') overT += dt; return; }
   if (hitStop > 0) { hitStop -= dt; return; }
   if (run.started && !run.timeUp) {
-    run.elapsed += dt;
-    run.timeLeft -= dt;
+    run.elapsed += dt; run.timeLeft -= dt;
     var sec = Math.ceil(Math.max(0, run.timeLeft));
     if (run.timeLeft <= 5 && sec !== run.ticked && run.timeLeft > 0) { run.ticked = sec; play('tick'); }
-    if (run.timeLeft <= 0) {
-      run.timeLeft = 0; run.timeUp = true;
-      addText("TIME!", 195, 260, 54, '#fff', { life: 1.2, vy: -10, sw: 7 });
-      if (!ball || ball.state === 'ready') overTimer = 0.7;
-    }
+    if (run.timeLeft <= 0) { run.timeLeft = 0; run.timeUp = true; addText('TIME!', 195, 260, 54, '#fff', { life: 1.2, vy: -10, sw: 7 }); if (!ball || ball.state === 'ready') overTimer = 0.7; }
   }
   updateHoop(dt);
   if (overTimer >= 0) { overTimer -= dt; if (overTimer < 0) { showOver(); return; } }
-  if (!ball && overTimer < 0) {
-    spawnTimer -= dt;
-    if (spawnTimer <= 0) spawnBall();
-  }
+  if (!ball && overTimer < 0) { spawnTimer -= dt; if (spawnTimer <= 0) spawnBall(); }
   if (ball) {
     ball.age += dt;
-    if (ball.state === 'ready') {
-      if (isFire()) emitFire({ x: ball.x, y: ball.y, vx: 0, vy: 0 }, 1);
-    } else {
-      // trail
-      ball.trail.push({ x: ball.x, y: ball.y }); if (ball.trail.length > 9) ball.trail.shift();
-      if (isFire()) { ball.fire = true; emitFire(ball, 2); }
-      updateBallPhysics(ball, dt);
+    if (ball.state === 'ready') { if (isFire()) emitFire3(ball, 1); }
+    else {
+      ball.trail.push({ x: ball.x, y: ball.y, z: ball.z }); if (ball.trail.length > 9) ball.trail.shift();
+      if (isFire()) { ball.fire = true; emitFire3(ball, 2); }
+      stepBall(ball, dt, true);
     }
   }
 }
+
 function showOver() {
   screen = 'over'; overT = 0; shownScore = 0; fade = 0.6;
   prevBest = best; newBest = run.score > best && run.score > 0;
@@ -558,8 +704,6 @@ function showOver() {
 function startGame() {
   newRun(); screen = 'play'; fade = 0.7; play('click');
 }
-
-/* ---------- drawing screens ---------- */
 function drawWorld(g, t) {
   // g already has the shake transform
   g.drawImage(bgCache, 0, 0, W, H);
@@ -607,75 +751,87 @@ function drawHUD(g) {
   // hint
   if (r.shots < 3) {
     var a = r.shots === 0 ? 1 : 0.6;
-    T(g, r.started ? 'Flick the ball up toward the hoop' : 'Flick up to shoot - the clock starts on your first shot', 195, 826, r.started ? 17 : 15, '#ffe9c8', { alpha: a, sw: 4, stroke: '#1b0f38' });
+    T(g, r.started ? 'Swipe up: longer = deeper, angle = aim' : 'Swipe up from anywhere - longer swipe = more power', 195, 826, r.started ? 17 : 15, '#ffe9c8', { alpha: a, sw: 4, stroke: '#1b0f38' });
   }
 }
+
+/* ---------- drawing the play field ---------- */
+function inNetLayer(b) { var hd = Math.hypot(b.x - hoop.x, b.z - PC.Rz); return b.made && hd < PC.Rr + 0.6 && b.y < PC.Ry + 1.6 && b.y > PC.Ry - PC.netLen - 1.4; }
+function currentAim() { if (!pointer || pointer.pts.length < 2 || !ball || ball.state !== 'ready') return null; var v = swipeVec(pointer.pts); return Phys.aim(v.dx, v.dy, null); }
+function drawAimFloor(g, L) {
+  var c = P(L.xl, 0, L.zl), rad = 1.7 * c.k, pts = [];
+  for (var i = 0; i < 24; i++) { var a = i / 24 * TAU; pts.push([L.xl + Math.cos(a) * 1.7, .02, L.zl + Math.sin(a) * 1.7]); }
+  var gr = g.createRadialGradient(c.x, c.y, 0, c.x, c.y, rad); gr.addColorStop(0, 'rgba(255,240,200,.38)'); gr.addColorStop(.6, 'rgba(255,240,200,.16)'); gr.addColorStop(1, 'rgba(255,240,200,0)');
+  poly(g, pts, gr);
+}
+function drawAimArc(g, L) {
+  var s = PC.start, T = L.T * PREVIEW_FRAC, n = 11;
+  g.save();
+  for (var i = 1; i <= n; i++) {
+    var t = T * i / n, x = s.x + L.vx * t, y = s.y + L.vy * t - PC.g / 2 * t * t, z = s.z + L.vz * t, p = P(x, y, z);
+    g.fillStyle = 'rgba(255,248,225,' + (0.55 * (1 - i / (n + 2))) + ')'; g.beginPath(); g.arc(p.x, p.y, Math.max(1.6, p.k * .22), 0, TAU); g.fill();
+  }
+  g.restore();
+}
 function drawPlay(g) {
-  var t = clock;
-  hoopBack(g, hoop.x, RIM_Y, RIM_S, 1);
-  // swipe guide for first shots
-  if (run.shots === 0 && ball && ball.state === 'ready' && !pointer) {
-    g.save(); g.strokeStyle = 'rgba(255,247,207,.85)'; g.lineWidth = 4; g.lineCap = 'round'; g.setLineDash([2, 16]);
-    g.lineDashOffset = -t * 40; g.beginPath(); g.moveTo(START.x, START.y - 40); g.quadraticCurveTo(START.x - 6, 600, START.x + 4, 500); g.stroke(); g.restore();
-  }
-  // ready ring
-  if (ball && ball.state === 'ready') {
-    g.save(); g.strokeStyle = 'rgba(255,255,255,' + (0.35 + 0.2 * Math.sin(t * 4)) + ')'; g.lineWidth = 3; g.setLineDash([6, 6]);
-    g.beginPath(); g.arc(START.x, START.y, 40, 0, TAU); g.stroke(); g.restore();
-  }
-  // fire particles behind balls
+  var t = clock, hx = hoop.x, all = ghosts.slice(); if (ball) all.push(ball);
+  var aimL = currentAim();
+  // floor layer: landing marker + ball shadows
+  if (aimL) drawAimFloor(g, aimL);
+  for (var i = 0; i < all.length; i++) drawShadow(g, all[i], all[i].gAge ? clamp(1 - (all[i].gAge - 1.6) / 0.6, 0, 1) : 1);
+  function alphaOf(b) { return b.gAge ? clamp(1 - (b.gAge - 1.6) / 0.6, 0, 1) : 1; }
+  // balls behind the board plane
+  for (i = 0; i < all.length; i++) if (all[i].z > PC.Zb + 0.3 && all[i].state !== 'ready') drawBall3(g, all[i], all[i].fire, alphaOf(all[i]));
+  drawPole(g, hx); drawBoard(g, hx);
+  var netN = { balls: [], sway: null };
+  for (i = 0; i < all.length; i++) if (inNetLayer(all[i])) netN.balls.push(all[i]);
+  if (hoop.netAmp > 0 && !netN.balls.length) { var am = hoop.netAmp * .55; netN.sway = { ax: Math.sin(hoop.netT * 17) * am * .8, az: Math.cos(hoop.netT * 13) * am * .5 }; }
+  drawRing(g, hx, 'back'); drawNet(g, hx, 'back', netN);
+  for (i = 0; i < netN.balls.length; i++) drawBall3(g, netN.balls[i], netN.balls[i].fire, alphaOf(netN.balls[i]));
+  drawNet(g, hx, 'front', netN); drawRing(g, hx, 'front');
+  if (aimL) drawAimArc(g, aimL);
+  // fire particles
   g.save(); g.globalCompositeOperation = 'lighter';
-  for (var i = 0; i < particles.length; i++) {
+  for (i = 0; i < particles.length; i++) {
     var p = particles[i]; if (p.color !== 'fire') continue;
-    var k = p.life / p.max; g.globalAlpha = clamp(k * 1.2, 0, 1);
-    var rad = p.size * (0.4 + 0.6 * k);
-    var fg = g.createRadialGradient(p.x, p.y, 0, p.x, p.y, rad);
-    fg.addColorStop(0, k > .5 ? 'rgba(255,240,150,1)' : 'rgba(255,170,50,1)'); fg.addColorStop(1, 'rgba(255,60,20,0)');
+    var k = p.life / p.max; g.globalAlpha = clamp(k * 1.2, 0, 1); var rad = p.size * (0.4 + 0.6 * k);
+    var fg = g.createRadialGradient(p.x, p.y, 0, p.x, p.y, rad); fg.addColorStop(0, k > .5 ? 'rgba(255,240,150,1)' : 'rgba(255,170,50,1)'); fg.addColorStop(1, 'rgba(255,60,20,0)');
     g.fillStyle = fg; g.beginPath(); g.arc(p.x, p.y, rad, 0, TAU); g.fill();
   }
   g.restore();
-  // plain ball trail
-  if (ball && ball.state === 'flight' && !isFire()) {
-    for (i = 0; i < ball.trail.length; i++) {
-      var tp = ball.trail[i], f = (i + 1) / ball.trail.length;
-      g.fillStyle = 'rgba(255,255,255,' + (0.16 * f) + ')'; g.beginPath(); g.arc(tp.x, tp.y, ballR(tp.y) * (0.4 + 0.5 * f), 0, TAU); g.fill();
-    }
+  // first-shot guide + ready ring
+  if (ball && ball.state === 'ready') {
+    var bp = ballScreen(ball);
+    if (run.shots === 0 && !pointer) { g.save(); g.strokeStyle = 'rgba(255,247,207,.85)'; g.lineWidth = 4; g.lineCap = 'round'; g.setLineDash([2, 16]); g.lineDashOffset = -t * 40; g.beginPath(); g.moveTo(bp.x, bp.y + 70); g.quadraticCurveTo(bp.x - 6, bp.y - 20, bp.x + 4, bp.y - 110); g.stroke(); g.restore(); }
+    g.save(); g.strokeStyle = 'rgba(255,255,255,' + (0.35 + 0.2 * Math.sin(t * 4)) + ')'; g.lineWidth = 3; g.setLineDash([6, 6]); g.beginPath(); g.arc(bp.x, bp.y, bp.r + 12, 0, TAU); g.stroke(); g.restore();
   }
-  // balls that are inside the net (made shots dropping through) sit between back rim and front rim/net
-  for (i = 0; i < ghosts.length; i++) if (ghosts[i].inside && ghosts[i].y < NET_BOTTOM + BALL_R) drawBall(g, ghosts[i], 1, ghosts[i].fire);
+  // plain trail
+  if (ball && ball.state === 'flight' && !isFire()) for (i = 0; i < ball.trail.length; i++) { var tp = P(ball.trail[i].x, ball.trail[i].y, ball.trail[i].z), f = (i + 1) / ball.trail.length; g.fillStyle = 'rgba(255,255,255,' + (0.14 * f) + ')'; g.beginPath(); g.arc(tp.x, tp.y, Math.max(MIN_BALL_PX, tp.k) * (0.4 + 0.5 * f), 0, TAU); g.fill(); }
+  // front balls
+  for (i = 0; i < ghosts.length; i++) { var gb = ghosts[i]; if (inNetLayer(gb) || gb.z > PC.Zb + 0.3) continue; drawBall3(g, gb, gb.fire, alphaOf(gb)); }
   if (ball) {
-    var b = ball, bob = b.state === 'ready' ? Math.sin(t * 3) * 3 : 0;
-    var sc = b.state === 'ready' ? easeBack(b.age / 0.25) : 1;
-    var bb = { x: b.x, y: b.y + bob, spin: b.spin };
-    // the live ball is always in front: it is either rising, still above the rim, or falling beside/behind the rim
-    if (b.state !== 'flight') drawBall(g, bb, clamp(b.age / 0.12, 0, 1), isFire(), ballR(b.y) * clamp(sc, 0.01, 1.2));
+    if (ball.state === 'ready') { var bob = Math.sin(t * 3) * 0.1, sc = clamp(easeBack(ball.age / 0.25), 0.01, 1.2); drawBall3(g, { x: ball.x, y: ball.y + bob, z: ball.z, M: ball.M }, isFire(), clamp(ball.age / 0.12, 0, 1), sc); }
+    else if (!inNetLayer(ball) && ball.z <= PC.Zb + 0.3) drawBall3(g, ball, isFire());
   }
-  hoopFront(g, hoop.x, RIM_Y, RIM_S, 1, hoop.netAmp, hoop.netT);
-  // everything else (rising balls, balls that missed beside/behind the rim, balls out the bottom of the net) is drawn IN FRONT
-  for (i = 0; i < ghosts.length; i++) if (!(ghosts[i].inside && ghosts[i].y < NET_BOTTOM + BALL_R)) drawBall(g, ghosts[i], 1, ghosts[i].fire);
-  if (ball && ball.state === 'flight') drawBall(g, ball, 1, isFire(), ballR(ball.y));
   // sparkles
   g.save(); g.globalCompositeOperation = 'lighter';
-  for (i = 0; i < particles.length; i++) {
-    p = particles[i]; if (p.color === 'fire') continue;
-    g.globalAlpha = clamp(p.life / p.max * 1.4, 0, 1); g.fillStyle = p.color;
-    g.beginPath(); g.arc(p.x, p.y, p.size * clamp(p.life / p.max + 0.3, 0, 1), 0, TAU); g.fill();
-  }
+  for (i = 0; i < particles.length; i++) { p = particles[i]; if (p.color === 'fire') continue; g.globalAlpha = clamp(p.life / p.max * 1.4, 0, 1); g.fillStyle = p.color; g.beginPath(); g.arc(p.x, p.y, p.size * clamp(p.life / p.max + 0.3, 0, 1), 0, TAU); g.fill(); }
   g.restore();
 }
 function drawSwipeTrail(g) {
-  if (!pointer || screen !== 'play' || pointer.pts.length < 2) return;
-  var pts = pointer.pts, now = pts[pts.length - 1].t;
-  g.save(); g.lineCap = 'round'; g.lineJoin = 'round';
-  for (var i = 1; i < pts.length; i++) {
-    var age = now - pts[i].t; var a = clamp(1 - age / 380, 0, 1); if (a <= 0) continue;
-    g.strokeStyle = 'rgba(255,226,122,' + (0.55 * a) + ')'; g.lineWidth = 6 + 20 * a;
-    g.beginPath(); g.moveTo(pts[i - 1].x, pts[i - 1].y); g.lineTo(pts[i].x, pts[i].y); g.stroke();
-    g.strokeStyle = 'rgba(255,255,255,' + a + ')'; g.lineWidth = 2 + 3 * a;
-    g.beginPath(); g.moveTo(pts[i - 1].x, pts[i - 1].y); g.lineTo(pts[i].x, pts[i].y); g.stroke();
+  if (!pointer || screen !== 'play' || pointer.pts.length < 2 || pressed) return;
+  var a = pointer.pts[0], b = pointer.pts[pointer.pts.length - 1], L = currentAim();
+  g.save(); g.lineCap = 'round';
+  g.strokeStyle = 'rgba(255,226,122,.35)'; g.lineWidth = 14; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+  g.strokeStyle = 'rgba(255,255,255,.8)'; g.lineWidth = 3; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+  g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.arc(b.x, b.y, 7, 0, TAU); g.fill();
+  if (L) { // power pips
+    var n = 10, on = Math.round(clamp(L.p, 0, 1.3) / 1.3 * n);
+    for (var i = 0; i < n; i++) { g.fillStyle = i < on ? (L.p > 1 ? '#ff7a5a' : '#ffe27a') : 'rgba(255,255,255,.22)'; g.beginPath(); g.arc(a.x - 45 + i * 10, a.y + 26, 3.2, 0, TAU); g.fill(); }
   }
   g.restore();
 }
+
 function drawTexts(g) {
   for (var i = 0; i < texts.length; i++) {
     var x = texts[i], k = x.life / x.max;
@@ -691,7 +847,7 @@ function drawTitle(g) {
   var sway = Math.sin(t * 1.4) * 0.5;
   hoopBack(g, 195, 470, RIM_S * 1.15, 1);
   var bl = { x: 354, y: 706 + Math.sin(t * 2.6) * 5, spin: t * 0.8 };
-  drawBall(g, bl, 1, false, 24);
+  drawBall2D(g, bl, 1, false, 24);
   hoopFront(g, 195, 470, RIM_S * 1.15, 1, 0.25 + 0.25 * Math.max(0, Math.sin(t * 2)), t);
   pill(g, 130, 598, 130, 50, 18);
   T(g, 'BEST', 150, 624, 13, '#ffd66b', { a: 'left', f: FONT_L, ls: 1 });
@@ -737,7 +893,6 @@ function drawOver(g) {
   bigButton(g, 'retry', 'RETRY', 40);
   smallButton(g, 'menu', 'MENU', 'rgba(20,10,45,.85)');
 }
-
 function draw() {
   var g = ctx;
   g.setTransform(1, 0, 0, 1, 0, 0);
@@ -784,27 +939,29 @@ cv.addEventListener('pointerdown', function (e) {
   pressed = hitBtn(p);
   try { cv.setPointerCapture(e.pointerId); } catch (er) {}
 });
+
 cv.addEventListener('pointermove', function (e) {
   e.preventDefault();
   if (!pointer || pointer.id !== e.pointerId) return;
   var evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
   if (!evs.length) evs = [e];
   for (var i = 0; i < evs.length; i++) pointer.pts.push(toWorld(evs[i]));
-  if (pointer.pts.length > 40) pointer.pts.splice(0, pointer.pts.length - 40);
+  if (pointer.pts.length > 60) pointer.pts.splice(1, pointer.pts.length - 60);
 });
 function endPointer(e, cancel) {
   e.preventDefault();
   if (!pointer || pointer.id !== e.pointerId) return;
   var p = toWorld(e);
   var pts = pointer.pts, pr = pressed;
-  var paused = pts.length && (p.t - pts[pts.length - 1].t) > 140;
+  pts.push(p);
   pointer = null; pressed = null;
   if (cancel) return;
   if (pr) { if (hitBtn(p) === pr) press(pr); return; }
-  if (screen === 'play' && !paused) tryFlick(pts);
+  if (screen === 'play') tryFlick(pts);
 }
 cv.addEventListener('pointerup', function (e) { endPointer(e, false); });
 cv.addEventListener('pointercancel', function (e) { endPointer(e, true); });
+
 ['touchstart', 'touchmove', 'gesturestart', 'gesturechange', 'wheel', 'contextmenu', 'dblclick'].forEach(function (n) {
   document.addEventListener(n, function (e) { if (e.cancelable) e.preventDefault(); }, { passive: false });
 });
@@ -824,21 +981,29 @@ try { document.fonts.load("40px 'Lilita One'"); document.fonts.load("12px 'Bunge
 resize();
 requestAnimationFrame(function (ts) { last = ts; frame(ts); });
 
+
 /* ---------- debug / test hooks (read-only) ---------- */
 window.__swish = {
   info: function () {
     return {
       screen: screen, score: run ? run.score : 0, streak: run ? run.streak : 0, bestStreak: run ? run.bestStreak : 0,
-      makes: run ? run.makes : 0, swishes: run ? run.swishes : 0, shots: run ? run.shots : 0,
+      makes: run ? run.makes : 0, swishes: run ? run.swishes : 0, banks: run ? run.banks : 0, shots: run ? run.shots : 0,
       timeLeft: run ? run.timeLeft : 0, started: run ? run.started : false, timeUp: run ? run.timeUp : false,
       fire: isFire(), best: best, newBest: newBest,
-      ball: ball ? { x: ball.x, y: ball.y, vx: ball.vx, vy: ball.vy, state: ball.state } : null,
-      hoop: { x: hoop.x, y: RIM_Y, amp: hoop.amp, omega: hoop.omega, phase: hoop.phase }, ghosts: ghosts.length,
+      ball: ball ? { x: ball.x, y: ball.y, z: ball.z, vx: ball.vx, vy: ball.vy, vz: ball.vz, state: ball.state, t: ball.t, rim: ball.rim, board: ball.board } : null,
+      hoop: { x: hoop.x, amp: hoop.amp, omega: hoop.omega, phase: hoop.phase }, ghosts: ghosts.length,
       scale: scale, offX: offX, offY: offY, sfx: statsLog.slice(-60), audio: AC ? AC.state : 'none', overT: overT, dbg: run ? run.dbg : null, lastRes: run ? run.lastRes : null
     };
   },
+  // inverse of the aim mapping (for the test bot): swipe that lands at (xl, zl) with no nudge
+  swipeFor: function (xl, zl) { var C = Phys.C, p = (zl - C.zNear) / (C.zFar - C.zNear), L = C.Lmin + p * (C.Lmax - C.Lmin), a = Math.atan(xl / C.lat); return { dx: Math.sin(a) * L, dy: -Math.cos(a) * L, p: p, T: Phys.landT(C.vyLo + (C.vyHi - C.vyLo) * p) }; },
+  hoopAt: function (t) { return hoopAt(t); },
+  project: function (x, y, z) { return P(x, y, z); },
+  ballScreen: function () { return ball ? ballScreen(ball) : null; },
+  C: Phys.C,
   buttons: BTN
 };
+
 })();
 </script>
 </body>
